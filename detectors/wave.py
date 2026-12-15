@@ -1,17 +1,23 @@
 import time
-import cv2
-import numpy as np
 from collections import deque
 from typing import Optional
 
+import cv2
+
+from detectors.events import Event
+
 
 class WaveDetector:
-    def __init__(self, cfg: dict, downscale_width: int = 320):
+    """
+    Legacy, very lightweight wave detector (no MediaPipe). Tracks the largest
+    bright blob and counts left/right direction changes. Used only when the
+    MediaPipe gesture detector is disabled or unavailable.
+    """
+
+    def __init__(self, cfg: dict):
         self.min_magnitude = cfg.get("min_magnitude", 6.0)
         self.min_oscillations = int(cfg.get("min_oscillations", 2))
         self.history_seconds = cfg.get("history_seconds", 2.0)
-        self.downscale_width = downscale_width
-
         self.history = deque()
 
     def _find_largest_centroid(self, frame):
@@ -27,38 +33,25 @@ class WaveDetector:
         M = cv2.moments(c)
         if M["m00"] == 0:
             return None
-        cx = int(M["m10"] / M["m00"])
-        return cx
+        return int(M["m10"] / M["m00"])
 
-    def update(self, frame) -> Optional[str]:
-        now = time.time()
+    def update(self, frame) -> Optional[Event]:
+        now = time.monotonic()
         cx = self._find_largest_centroid(frame)
-        if cx is None:
-            # clear history older than window
-            while self.history and now - self.history[0][0] > self.history_seconds:
-                self.history.popleft()
-            return None
-
-        self.history.append((now, cx))
-        # trim history
+        if cx is not None:
+            self.history.append((now, cx))
         while self.history and now - self.history[0][0] > self.history_seconds:
             self.history.popleft()
 
-        # compute oscillations: count sign changes in dx where magnitude > min_magnitude
         xs = [p[1] for p in self.history]
         if len(xs) < 3:
             return None
 
-        dxs = [xs[i+1] - xs[i] for i in range(len(xs)-1)]
-        signs = [1 if d > self.min_magnitude else (-1 if d < -self.min_magnitude else 0) for d in dxs]
-        # count non-zero sign changes
-        filtered = [s for s in signs if s != 0]
-        if len(filtered) < 2:
-            return None
-        oscillations = sum(1 for i in range(len(filtered)-1) if filtered[i] != filtered[i+1])
+        # count sign changes in dx where the step is larger than min_magnitude
+        dxs = [xs[i + 1] - xs[i] for i in range(len(xs) - 1)]
+        signs = [1 if d > self.min_magnitude else -1 for d in dxs if abs(d) > self.min_magnitude]
+        oscillations = sum(1 for i in range(len(signs) - 1) if signs[i] != signs[i + 1])
         if oscillations >= self.min_oscillations:
-            # clear history to avoid immediate re-trigger
-            self.history.clear()
-            return "wave"
-
+            self.history.clear()  # avoid immediate re-trigger
+            return Event("wave")
         return None
