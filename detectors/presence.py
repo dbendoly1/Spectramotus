@@ -12,8 +12,7 @@ class PresenceDetector:
 
     1. Is someone in front of the portrait?  (self.in_front)
        Comes from the face detector: a face for arrive_seconds -> in front;
-       no face for leave_seconds -> gone. (Without a face detector, movement
-       in the front area is used instead.)
+       no face for leave_seconds -> gone.
 
     2. Did someone move at the very left or right edge while the front is clear?
        (walking out of view, passing by) -> Event("look_left") / Event("look_right"),
@@ -49,18 +48,15 @@ class PresenceDetector:
         self.left_px = self.right_px = self.front_px = 0
         self.front_clear = False
 
-    def update(self, frame, face_seen: Optional[bool]) -> Optional[Event]:
-        """face_seen: from the face detector, or None if there is none."""
+    def update(self, frame, face_seen: bool) -> Optional[Event]:
+        """face_seen: whether the face detector sees a face in this frame."""
         now = time.monotonic()
         self._measure_motion(frame)
         if now < self.warmup_until:
             return None
 
-        moving_in_front = self.front_px >= self.front_max_pixels
-        if face_seen is None:
-            face_seen = moving_in_front  # no face detector: movement in front means "in front"
         self._update_in_front(face_seen, now)
-        self.front_clear = not face_seen and not moving_in_front
+        self.front_clear = not face_seen and self.front_px < self.front_max_pixels
         return self._update_side(now)
 
     def _measure_motion(self, frame):

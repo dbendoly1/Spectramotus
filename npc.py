@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Dict, List
 
 from detectors.events import Event
-from utils.cooldown import CooldownManager
 
 # Lower number = more important. If several reactions are detected at once,
 # or while waiting for an idle clip to finish, the most important one wins.
@@ -45,7 +44,6 @@ class NPC:
 
     def __init__(self, cfg: dict, media, pools: Dict[str, List[Path]]):
         self.media = media
-        self.cooldown = CooldownManager(cfg.get("cooldowns", {}))
         self.bags = {trigger: ShuffleBag(clips) for trigger, clips in pools.items() if clips}
         self.idle_pause = float((cfg.get("idle") or {}).get("pause_seconds", 2.0))
         self.clip_gap = float(cfg.get("clip_gap_seconds", 3.0))
@@ -67,7 +65,7 @@ class NPC:
 
     def update(self, events: List[Event], in_front: bool):
         """Called after every detection frame with that frame's events."""
-        ready = [e for e in events if e.kind in self.bags and self.cooldown.is_ready(e.kind)]
+        ready = [e for e in events if e.kind in self.bags]  # ignore reactions this character has no clips for
         event = min(ready, key=self._priority) if ready else None
 
         if self.media.is_busy():
@@ -108,6 +106,5 @@ class NPC:
         clip = self.bags[event.kind].next()
         if self.media.play_file(clip):
             self.logger.info(f"Reaction: {event.kind} -> {clip.name} (confidence {event.confidence:.2f})")
-            self.cooldown.record(event.kind)
             self._idle_playing = False
             self._after_reaction = True

@@ -1,3 +1,4 @@
+import sys
 import time
 import logging
 from pathlib import Path
@@ -15,11 +16,9 @@ except Exception:
 from media_manager import MediaManager
 from detectors.presence import PresenceDetector
 from detectors.faces import FaceDetector
-from detectors.wave import WaveDetector
 from detectors.mediapipe_gestures import MediaPipeGestureDetector
 from npc import NPC
 from utils import tuning_view
-from utils.image_utils import resize_width
 from utils.keys import KeyListener
 from utils.assets import find_asset_root, build_clip_pools
 
@@ -34,32 +33,21 @@ def setup_logging(level_str: str):
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s: %(message)s")
 
 
-def create_detectors(cfg: dict, logger):
-    """
-    Returns (face detector or None, gesture detector).
-    MediaPipe face + hand gestures if enabled and available; otherwise no face
-    detector (presence falls back to motion in the centre) and the legacy wave detector.
-    """
-    if cfg.get("gestures", {}).get("mediapipe_enabled", True):
-        try:
-            faces = FaceDetector(cfg.get("presence", {}))
-            faces.start()
-            gestures = MediaPipeGestureDetector(cfg.get("gestures", {}))
-            gestures.start()
-            logger.info("Detection: MediaPipe faces + hand gestures (wave, thumbs up)")
-            return faces, gestures
-        except Exception:
-            logger.exception("MediaPipe unavailable; using motion-only presence and legacy wave detector")
-    logger.info("Detection: motion-only presence + legacy wave detector (no thumbs up)")
-    return None, WaveDetector(cfg.get("wave", {}))
+def create_detectors(cfg: dict):
+    """MediaPipe face + hand gesture detectors. Raises if mediapipe or a model file is missing."""
+    faces = FaceDetector(cfg.get("presence", {}))
+    faces.start()
+    gestures = MediaPipeGestureDetector(cfg.get("gestures", {}))
+    gestures.start()
+    return faces, gestures
 
 
 def open_camera(cfg: dict, logger):
     """Returns a function that grabs one BGR frame (or None), and a function that closes the camera."""
-    # Capture at a low resolution suited to detection, not the sensor default,
-    # so the ISP/hardware does the downscaling instead of per-frame Python/cv2 work.
-    capture_w = int(cfg.get("capture_width", 640))
-    capture_h = int(cfg.get("capture_height", 480))
+    # Ask the camera for exactly the detection size, so its own hardware does
+    # the scaling instead of a per-frame resize in Python.
+    capture_w = int(cfg.get("capture_width", 320))
+    capture_h = int(cfg.get("capture_height", 240))
 
     if PICAMERA2_AVAILABLE:
         try:
@@ -102,16 +90,19 @@ def open_camera(cfg: dict, logger):
     return grab, cap.release
 
 
-def main():
+def main() -> int:
+    """Returns 0 after a normal quit (key press), 1 if startup failed."""
     root = Path(__file__).parent
     cfg = load_config(root / "config.yaml")
     setup_logging(cfg.get("log_level", "INFO"))
     logger = logging.getLogger("main")
 
-    grab_frame, close_camera = open_camera(cfg, logger)
-    if grab_frame is None:
-        logger.error("Cannot open camera")
-        return
+    try:
+        faces, gestures = create_detectors(cfg)
+    except Exception as exc:
+        logger.error(f"MediaPipe is required: {exc}. Install it with: pip install mediapipe")
+        return 1  # startup failed: start.sh retries
+    logger.info("Detection: MediaPipe faces + hand gestures (wave, thumbs up)")
 
     asset_root = find_asset_root(cfg)
     pools = build_clip_pools(asset_root, cfg)
@@ -121,14 +112,25 @@ def main():
     if missing:
         logger.warning(f"No clips for: {', '.join(missing)}")
 
-    media = MediaManager(cfg, asset_root)
+    try:
+        media = MediaManager(cfg, asset_root)
+    except RuntimeError as exc:
+        logger.error(str(exc))
+        return 1  # startup failed: start.sh retries
+
+    grab_frame, close_camera = open_camera(cfg, logger)
+    if grab_frame is None:
+        logger.error("Cannot open camera")
+        media.shutdown()
+        return 1  # startup failed: start.sh retries
+
     npc = NPC(cfg, media, pools)
     presence = PresenceDetector(cfg.get("presence", {}))
-    faces, gestures = create_detectors(cfg, logger)
 
     detect_interval = 1.0 / float(cfg.get("frame_rate", 10))
     idle_detect_interval = 1.0 / float(cfg.get("idle_frame_rate", 5))  # lighter while idle clips play
-    downscale_width = cfg.get("downscale_width", 320)
+    detect_size = (int(cfg.get("capture_width", 320)), int(cfg.get("capture_height", 240)))
+    resize_warned = False
     show_tuning = bool(cfg.get("tuning_view", False))
     keys = KeyListener() if cfg.get("quit_on_any_key", True) else None
     next_detect = 0.0
@@ -155,10 +157,16 @@ def main():
             if frame is None:
                 time.sleep(0.1)
                 continue
-            small = resize_width(frame, downscale_width)
+            if (frame.shape[1], frame.shape[0]) != detect_size:
+                # Camera couldn't deliver the requested size: resize here instead (costs a little CPU).
+                if not resize_warned:
+                    logger.info(f"Camera gives {frame.shape[1]}x{frame.shape[0]}; resizing to {detect_size[0]}x{detect_size[1]}")
+                    resize_warned = True
+                frame = cv2.resize(frame, detect_size, interpolation=cv2.INTER_AREA)
+            small = frame
 
             started = time.monotonic()
-            face_seen = faces.update(small) if faces else None
+            face_seen = faces.update(small)
             events = [e for e in (presence.update(small, face_seen), gestures.update(small)) if e]
             stats.append(time.monotonic() - started)
             npc.update(events, presence.in_front)
@@ -181,8 +189,9 @@ def main():
         if keys:
             keys.close()
         tuning_view.close()
-        media.shutdown()  # stops VLC / cv2 playback
+        media.shutdown()  # stops VLC and closes the window
+    return 0  # normal quit: start.sh does not restart
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -4,9 +4,7 @@ import sys
 import time
 import tkinter as tk
 from pathlib import Path
-from typing import Optional
 
-import cv2
 from PIL import Image, ImageOps
 
 try:
@@ -38,20 +36,27 @@ class MediaManager:
     responsive and switches between base image and video.
     """
 
-    # Cover the video with the base image this long before the clip ends, so
-    # the end of the clip never flashes black.
-    END_MARGIN_MS = 150
+    # Show the video only once VLC has been playing this long (it is surely drawing by then).
+    SHOW_AFTER_MS = 100
+    # Cover the video with the base image (or pause, see keep_video_on_top) this
+    # long before the clip ends, so the end of the clip never flashes black.
+    END_MARGIN_MS = 250
 
-    def __init__(self, cfg: dict, asset_root: Optional[Path] = None):
-        self.asset_root = Path(asset_root) if asset_root else Path(__file__).parent / "assets"
-        self.stop_file = Path(cfg.get("stop_file", "stop_media"))  # create this file to stop a clip
+    def __init__(self, cfg: dict, asset_root: Path):
+        if vlc is None:
+            raise RuntimeError(f"VLC is required but python-vlc could not load ({VLC_IMPORT_ERROR}). "
+                               "Install the VLC app and: pip install python-vlc")
+        self.asset_root = Path(asset_root)
         self.logger = logging.getLogger("media")
+        # true: after the first clip the video window stays in front; each clip
+        # pauses on its last frame (should match the base image) instead of
+        # switching back to the image window -- no window switching at all.
+        self.keep_video_on_top = bool(cfg.get("keep_video_on_top", False))
 
         self.last_finished = float("-inf")  # time.monotonic() when the last clip ended
         self.closed = False                 # window was closed
         self._playing = None                # path of the clip currently playing
         self._video_shown = False
-        self._cap = None                    # OpenCV fallback player
 
         # --- the window: a video area with the base image stacked on top ------
         self.win = tk.Tk()
@@ -71,29 +76,23 @@ class MediaManager:
         self.win.update()  # window must exist before VLC can draw into it
 
         # --- VLC, drawing into the video area ----------------------------------
-        self._vlc = None
-        self._player = None
-        if vlc is not None and cfg.get("use_vlc", True):
-            try:
-                args = ["--no-video-title-show", "--quiet"]
-                if sys.platform.startswith("linux"):
-                    args.append("--no-xlib")
-                self._vlc = vlc.Instance(args)
-                self._player = self._vlc.media_player_new()
-                handle = self.video.winfo_id()
-                if sys.platform == "win32":
-                    self._player.set_hwnd(handle)
-                else:
-                    self._player.set_xwindow(handle)
-                self._player.video_set_mouse_input(False)
-                self._player.video_set_key_input(False)
-            except Exception:
-                self.logger.exception("VLC unavailable; using OpenCV playback (slower)")
-                self._player = None
-        if self._player is None:
-            reason = f"python-vlc could not load: {VLC_IMPORT_ERROR}" if VLC_IMPORT_ERROR else "use_vlc is off or VLC failed to start"
-            self.logger.warning(f"Playing clips with slow OpenCV fallback ({reason}). "
-                                "Install with: pip install python-vlc (and the VLC app)")
+        args = ["--no-video-title-show", "--quiet"]
+        if sys.platform.startswith("linux"):
+            args.append("--no-xlib")
+        self._vlc = vlc.Instance(args)
+        if self._vlc is None:
+            self.win.destroy()
+            raise RuntimeError("VLC is required but failed to start. Is the VLC app installed?")
+        self._player = self._vlc.media_player_new()
+        handle = self.video.winfo_id()
+        if sys.platform == "win32":
+            self._player.set_hwnd(handle)
+        else:
+            self._player.set_xwindow(handle)
+        self._player.video_set_mouse_input(False)
+        self._player.video_set_key_input(False)
+        # Fill the screen and crop overflow. Set once here so it applies from a clip's first frame.
+        self._player.video_set_crop_geometry(f"{self.width}:{self.height}")
 
     def _load_base_image(self, rel):
         path = self.asset_root / rel
@@ -116,7 +115,7 @@ class MediaManager:
     # --- public API ---------------------------------------------------------
 
     def is_busy(self) -> bool:
-        """True while a clip is playing (detection should be paused)."""
+        """True while a clip is playing."""
         return self._playing is not None
 
     def play_file(self, clip) -> bool:
@@ -130,20 +129,8 @@ class MediaManager:
             self.logger.warning(f"Clip not found: {path}")
             return False
 
-        if self._player is not None:
-            self._player.set_media(self._vlc.media_new(str(path)))
-            self._player.play()
-            self._player.video_set_crop_geometry(f"{self.width}:{self.height}")  # fill screen, crop overflow
-        else:
-            self._cap = cv2.VideoCapture(str(path))
-            if not self._cap.isOpened():
-                self.logger.warning(f"Unable to open clip: {path}")
-                self._cap = None
-                return False
-            fps = self._cap.get(cv2.CAP_PROP_FPS)
-            self._frame_dt = 1.0 / fps if fps and fps > 1 else 1 / 30
-            self._next_frame = time.monotonic()
-
+        self._player.set_media(self._vlc.media_new(str(path)))
+        self._player.play()
         self.logger.info(f"Playing clip: {path.name}")
         self._playing = path
         self._video_shown = False
@@ -154,24 +141,14 @@ class MediaManager:
         if self.closed:
             return
         if self._playing is not None:
-            if self._player is not None:
-                self._tick_vlc()
-            else:
-                self._tick_cv2()
-            if self._playing is not None and self.stop_file.exists():
-                self.stop_file.unlink(missing_ok=True)
-                self.logger.info("Stop file detected; stopping clip")
-                self._finish()
+            self._tick_vlc()
         try:
             self.win.update()
         except tk.TclError:
             self.closed = True
 
     def shutdown(self):
-        if self._player is not None:
-            self._player.stop()
-        if self._cap is not None:
-            self._cap.release()
+        self._player.stop()
         try:
             self.win.destroy()
         except tk.TclError:
@@ -182,40 +159,27 @@ class MediaManager:
     def _tick_vlc(self):
         p = self._player
         if p.get_state() in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped):
-            self._finish()
+            self._finish(hold_last_frame=False)
             return
         t = p.get_time()
-        # Keep the base image on top until VLC is actually drawing frames.
-        if not self._video_shown and p.has_vout() and t > 0:
+        # Keep the base image on top until VLC is surely drawing frames.
+        if not self._video_shown and p.has_vout() and t >= self.SHOW_AFTER_MS:
             self.video.lift()
             self._video_shown = True
         length = p.get_length()
         if self._video_shown and length > 0 and t >= length - self.END_MARGIN_MS:
+            if self.keep_video_on_top:
+                p.set_pause(1)  # freeze on (nearly) the last frame; the window stays as it is
+                self._finish(hold_last_frame=True)
+            else:
+                self.image.lift()
+
+    def _finish(self, hold_last_frame: bool):
+        details = self._playback_stats()
+        if not hold_last_frame:
             self.image.lift()
-
-    def _tick_cv2(self):
-        if time.monotonic() < self._next_frame:
-            return
-        ok, frame = self._cap.read()
-        if not ok:
-            self._finish()
-            return
-        img = ImageOps.fit(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)), (self.width, self.height))
-        self._frame_photo = to_photo(img)  # keep a reference or Tk drops it
-        self.image.configure(image=self._frame_photo)
-        self._next_frame += self._frame_dt
-
-    def _finish(self):
-        self.image.configure(image=self._base_photo or "")
-        self.image.lift()
-        self.win.update_idletasks()  # base image is on screen before the video stops
-        details = ""
-        if self._player is not None:
-            details = self._playback_stats()
+            self.win.update_idletasks()  # base image is on screen before the video stops
             self._player.stop()
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
         self.logger.info(f"Finished clip: {self._playing.name}{details}")
         self._playing = None
         self.last_finished = time.monotonic()

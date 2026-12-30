@@ -1,5 +1,4 @@
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -8,4 +7,3 @@ class Event:
 
     kind: str  # "look_left", "look_right", "wave" or "thumbs_up"
     confidence: float = 1.0
-    timestamp: float = field(default_factory=time.monotonic)

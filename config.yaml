@@ -1,9 +1,9 @@
 # Display: one fullscreen window at the screen's own resolution; the base
-# image and clips fill it (cropping any overflow).
-# Clips play with VLC embedded in that window; false = slow OpenCV fallback.
-use_vlc: true
-# Create a file with this name to stop the current clip
-stop_file: stop_media
+# image and clips (played by VLC inside that window) fill it, cropping any overflow.
+# true = after the first clip the video stays in front and each clip pauses on
+# its last frame (which should match the base image) instead of switching back
+# to the image -- try this if there's a flash when clips start or end.
+keep_video_on_top: false
 
 camera_index: 0
 # Detection rate (checks per second). Detection is off during reaction clips
@@ -14,13 +14,10 @@ idle_frame_rate: 5
 # false = no detection at all during idle clips (lightest for video playback;
 # gestures made during an idle are then missed). Try this if clips are choppy.
 detect_during_idle: true
-# Detection frame width; 640x480 capture -> 320x240 for all detectors.
-downscale_width: 320
-# Resolution requested from the camera itself (Picamera2 ISP, or cv2.VideoCapture).
-# Keep this close to what detection actually needs -- capturing at the sensor's
-# full default resolution and downscaling in software wastes CPU every frame.
-capture_width: 640
-capture_height: 480
+# Camera picture size used by all detectors. The camera's own hardware scales
+# to this size; if a camera can't, the app resizes (one log line says so).
+capture_width: 320
+capture_height: 240
 
 # Show a small window with what the detectors see (zones, moving shape, faces,
 # hand sign + confidence). For tuning the values below in the real room.
@@ -43,10 +40,7 @@ presence:
   warmup_seconds: 2.0      # ignore the first seconds while the motion detector learns the empty scene
 
 gestures:
-  # MediaPipe hand gestures (wave + thumbs up) and the face detector above.
-  # If disabled or unavailable (e.g. weaker Pi), presence uses motion in the
-  # centre of the view and the legacy wave detector below is used (no thumbs up).
-  mediapipe_enabled: true
+  # MediaPipe hand gestures: wave and held hand signs.
   model_path: models/gesture_recognizer.task
   min_gesture_score: 0.5
   # Held hand signs -> trigger. MediaPipe sign names: Closed_Fist, Thumb_Up,
@@ -60,12 +54,6 @@ gestures:
   wave_min_swing: 0.05     # each swing must travel 5% of the view's width
   wave_min_swings: 2       # 2 = out and back
   wave_min_palm_frames: 2  # frames (within the wave) the hand must look like an open palm
-
-# Legacy wave detector (only used when MediaPipe is off/unavailable)
-wave:
-  min_magnitude: 4.0
-  min_oscillations: 2
-  history_seconds: 1.0
 
 # Character folder: at startup the app looks for a folder with this name at
 # the top of a USB drive (/media/<user>/<drive>/ on the Pi, D:\ E:\ ... on
@@ -92,17 +80,11 @@ base_image: baseimg.jpg   # if not found, any base*.jpg/.jpeg/.png is used (e.g.
 idle:
   pause_seconds: 2.0       # pause between idle clips (detection keeps running)
 
-cooldowns:                 # minimum seconds between two plays of the same reaction
-  look_left: 5.0
-  look_right: 5.0
-  wave: 3.0
-  thumbs_up: 5.0
-
 # Quiet time after a reaction clip (wave, thumbs up, look) before detection
 # resumes, so reactions don't play back to back.
 clip_gap_seconds: 3.0
 
-# Quit the app (closing VLC/player) when any key is pressed, whichever window has focus.
+# Quit the app when any key is pressed, whichever window has focus.
 quit_on_any_key: true
 
 log_level: INFO
